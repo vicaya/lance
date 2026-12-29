@@ -28,7 +28,7 @@ use super::collector::{InMemoryMemTableRef, InMemoryMemTables, LsmDataSourceColl
 use super::data_source::{FreshTierWatermark, ShardSnapshot};
 use super::planner::{LsmScanPlanner, sort_top_k};
 use super::point_lookup::LsmPointLookupPlanner;
-use super::projection::validate_projection_names;
+use super::projection::{canonical_output_schema, project_to_canonical, validate_projection_names};
 use super::sstable_cache::{DatasetCache, SsTableWarmer};
 use super::vector_search::ProbeBounds;
 use super::{SearchQuery, SearchState, validate_nearest_query};
@@ -246,6 +246,8 @@ pub struct LsmScanner {
     overfetch_factor: Option<f64>,
     /// See [`Self::with_memtable_filter_indexes`].
     memtable_filter_indexes: bool,
+    /// See [`Self::with_append_only`].
+    repeated_keys: Option<Arc<HashSet<ScalarValue>>>,
 }
 
 impl LsmScanner {
@@ -295,6 +297,7 @@ impl LsmScanner {
             warmer: None,
             overfetch_factor: None,
             memtable_filter_indexes: false,
+            repeated_keys: None,
         }
     }
 
@@ -343,6 +346,7 @@ impl LsmScanner {
             warmer: None,
             overfetch_factor: None,
             memtable_filter_indexes: false,
+            repeated_keys: None,
         }
     }
 
@@ -438,6 +442,29 @@ impl LsmScanner {
     /// row instead. Off by default: every in-memory row is read.
     pub fn with_memtable_filter_indexes(mut self, enabled: bool) -> Self {
         self.memtable_filter_indexes = enabled;
+        self
+    }
+
+    /// Read a table whose rows are never changed or deleted, only sometimes
+    /// written again. `repeated_keys` must have every single-column key that is
+    /// in more than one generation, and may have others. Only those are looked
+    /// up in newer generations, so counts and scans need not read the key of
+    /// every row, and a scan returns the key only if the projection has it.
+    /// Searches ignore this.
+    ///
+    /// Leaving out a repeated key returns its older copies as well.
+    ///
+    /// ```
+    /// # use std::{collections::HashSet, sync::Arc};
+    /// # use datafusion::common::ScalarValue;
+    /// # use lance::{Result, dataset::mem_wal::scanner::LsmScanner};
+    /// # async fn count(scanner: LsmScanner) -> Result<u64> {
+    /// let sent_again = HashSet::from([ScalarValue::from("event-7")]);
+    /// scanner.with_append_only(Arc::new(sent_again)).count_rows().await
+    /// # }
+    /// ```
+    pub fn with_append_only(mut self, repeated_keys: Arc<HashSet<ScalarValue>>) -> Self {
+        self.repeated_keys = Some(repeated_keys);
         self
     }
 
@@ -819,19 +846,44 @@ impl LsmScanner {
             if let Some(ordering) = ordering {
                 plan = sort_top_k(plan, ordering, &base_schema, self.limit, 0)?;
             }
+            if self.repeated_keys.is_some() {
+                // The lookup adds the key, which an append-only scan leaves out.
+                let asked_for = canonical_output_schema(projection, &base_schema, &[], false)?;
+                plan = project_to_canonical(plan, &asked_for)?;
+            }
             return Ok(match self.limit {
                 Some(n) => Arc::new(GlobalLimitExec::new(plan, 0, Some(n))),
                 None => plan,
             });
         }
 
+        self.scan_planner(collector, base_schema)
+            .plan_scan(
+                projection,
+                self.filter.as_ref(),
+                self.limit,
+                self.offset,
+                ordering,
+                self.with_memtable_gen,
+                self.with_row_address,
+            )
+            .await
+    }
+
+    fn scan_planner(
+        &self,
+        collector: LsmDataSourceCollector,
+        base_schema: SchemaRef,
+    ) -> LsmScanPlanner {
         let mut planner = LsmScanPlanner::new(
             collector,
             self.pk_columns.clone(),
             base_schema,
             Arc::clone(&self.identity_schema),
         );
-        planner = planner.with_memtable_filter_indexes(self.memtable_filter_indexes);
+        planner = planner
+            .with_memtable_filter_indexes(self.memtable_filter_indexes)
+            .with_append_only(self.repeated_keys.clone());
         if let Some(session) = &self.session {
             planner = planner.with_session(session.clone());
         }
@@ -844,18 +896,7 @@ impl LsmScanner {
         if let Some(warmer) = &self.warmer {
             planner = planner.with_warmer(warmer.clone());
         }
-
         planner
-            .plan_scan(
-                projection,
-                self.filter.as_ref(),
-                self.limit,
-                self.offset,
-                ordering,
-                self.with_memtable_gen,
-                self.with_row_address,
-            )
-            .await
     }
 
     /// Find rows matching a full-text query. Routes `create_plan` through the
@@ -918,6 +959,18 @@ impl LsmScanner {
         // plain scan needs none of the projected columns either, so it reads
         // only the key and filter columns instead of a possibly wide
         // projection. Searches keep their own plan.
+        if self.repeated_keys.is_some()
+            && !self.search.has_search()
+            && self.limit.is_none()
+            && self.offset.is_none()
+        {
+            let base_schema = self.schema();
+            validate_projection_names(self.projection.as_deref(), &base_schema, &[])?;
+            return self
+                .scan_planner(self.build_collector(), base_schema)
+                .count_append_only(self.filter.as_ref())
+                .await;
+        }
         let plan = if self.search.has_search() {
             self.create_plan().await?
         } else {

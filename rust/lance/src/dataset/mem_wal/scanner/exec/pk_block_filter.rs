@@ -27,13 +27,14 @@
 //! Already-blocked rows are dropped from the key set before probing older
 //! generations, preserving the per-row short-circuit.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use arrow::compute::filter_record_batch;
-use arrow_array::{BooleanArray, RecordBatch};
+use arrow_array::{Array, BooleanArray, RecordBatch, StringArray};
 use arrow_schema::SchemaRef;
 use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -61,6 +62,8 @@ pub struct PkBlockFilterExec {
     blocked: Vec<GenMembership>,
     /// Target neighbor count, used only to warn on a per-source under-fetch.
     k: usize,
+    /// When set, only these keys can be in more than one generation.
+    repeated_keys: Option<Arc<HashSet<ScalarValue>>>,
     properties: Arc<PlanProperties>,
 }
 
@@ -83,8 +86,15 @@ impl PkBlockFilterExec {
             pk_columns,
             blocked,
             k,
+            repeated_keys: None,
             properties,
         }
+    }
+
+    /// Probe only rows with one of these keys and keep every other row.
+    pub fn with_repeated_keys(mut self, keys: Option<Arc<HashSet<ScalarValue>>>) -> Self {
+        self.repeated_keys = keys;
+        self
     }
 }
 
@@ -138,12 +148,15 @@ impl ExecutionPlan for PkBlockFilterExec {
                 "PkBlockFilterExec requires exactly one child".to_string(),
             ));
         }
-        Ok(Arc::new(Self::new(
-            children[0].clone(),
-            self.pk_columns.clone(),
-            self.blocked.clone(),
-            self.k,
-        )))
+        Ok(Arc::new(
+            Self::new(
+                children[0].clone(),
+                self.pk_columns.clone(),
+                self.blocked.clone(),
+                self.k,
+            )
+            .with_repeated_keys(self.repeated_keys.clone()),
+        ))
     }
 
     fn execute(
@@ -157,6 +170,7 @@ impl ExecutionPlan for PkBlockFilterExec {
             config: Arc::new(FilterConfig {
                 pk_columns: self.pk_columns.clone(),
                 blocked: self.blocked.clone(),
+                repeated_keys: self.repeated_keys.clone(),
             }),
             k: self.k,
             schema: self.schema(),
@@ -174,6 +188,7 @@ impl ExecutionPlan for PkBlockFilterExec {
 struct FilterConfig {
     pk_columns: Vec<String>,
     blocked: Vec<GenMembership>,
+    repeated_keys: Option<Arc<HashSet<ScalarValue>>>,
 }
 
 struct PkBlockFilterStream {
@@ -189,12 +204,43 @@ struct PkBlockFilterStream {
     warned: bool,
 }
 
+/// The rows of `batch` whose key is one of `wanted`.
+fn rows_with_keys(
+    batch: &RecordBatch,
+    pk_indices: &[usize],
+    wanted: &HashSet<ScalarValue>,
+) -> DFResult<Vec<usize>> {
+    let [index] = pk_indices else {
+        return Err(DataFusionError::Internal(
+            "repeated keys need a primary key of one column".to_string(),
+        ));
+    };
+    let column = batch.column(*index);
+    if let Some(column) = column.as_any().downcast_ref::<StringArray>() {
+        let wanted: HashSet<&str> = wanted
+            .iter()
+            .filter_map(|key| key.try_as_str().flatten())
+            .collect();
+        return Ok((0..column.len())
+            .filter(|&row| column.is_valid(row) && wanted.contains(column.value(row)))
+            .collect());
+    }
+    let mut rows = Vec::new();
+    for row in 0..column.len() {
+        if wanted.contains(&ScalarValue::try_from_array(column, row)?) {
+            rows.push(row);
+        }
+    }
+    Ok(rows)
+}
+
 /// Keep only the rows no newer-gen membership contains. Async because SSTables
 /// are probed against their on-disk PK BTree.
 async fn filter_batch(batch: RecordBatch, config: Arc<FilterConfig>) -> DFResult<RecordBatch> {
     let FilterConfig {
         pk_columns,
         blocked,
+        repeated_keys,
     } = config.as_ref();
     if blocked.is_empty() || batch.num_rows() == 0 {
         return Ok(batch);
@@ -202,9 +248,18 @@ async fn filter_batch(batch: RecordBatch, config: Arc<FilterConfig>) -> DFResult
     let pk_indices = resolve_pk_indices(&batch, pk_columns)?;
     let to_df = |e: lance_core::Error| DataFusionError::Execution(e.to_string());
 
-    // One key per row, in the index key space.
-    let keys: Vec<ScalarValue> = (0..batch.num_rows())
-        .map(|row| {
+    // The rows to probe: all, or the ones whose key may be repeated.
+    let rows: Vec<usize> = match repeated_keys {
+        Some(repeated) => rows_with_keys(&batch, &pk_indices, repeated)?,
+        None => (0..batch.num_rows()).collect(),
+    };
+    if rows.is_empty() {
+        return Ok(batch);
+    }
+    // One key per probed row, in the index key space.
+    let keys: Vec<ScalarValue> = rows
+        .iter()
+        .map(|&row| {
             let values: Vec<ScalarValue> = pk_indices
                 .iter()
                 .map(|&col| ScalarValue::try_from_array(batch.column(col), row))
@@ -217,7 +272,7 @@ async fn filter_batch(batch: RecordBatch, config: Arc<FilterConfig>) -> DFResult
     // generation once (batched) rather than once per row, narrowing to the
     // still-live rows so an already-blocked row isn't re-probed against older
     // generations.
-    let mut blocked_row = vec![false; keys.len()];
+    let mut blocked_row = vec![false; batch.num_rows()];
     let mut live: Vec<usize> = (0..keys.len()).collect();
     for membership in blocked {
         if live.is_empty() {
@@ -226,11 +281,11 @@ async fn filter_batch(batch: RecordBatch, config: Arc<FilterConfig>) -> DFResult
         let live_keys: Vec<ScalarValue> = live.iter().map(|&i| keys[i].clone()).collect();
         let mask = membership.contains_keys(&live_keys).await.map_err(to_df)?;
         let mut next_live = Vec::with_capacity(live.len());
-        for (pos, &row) in live.iter().enumerate() {
+        for (pos, &i) in live.iter().enumerate() {
             if mask[pos] {
-                blocked_row[row] = true;
+                blocked_row[rows[i]] = true;
             } else {
-                next_live.push(row);
+                next_live.push(i);
             }
         }
         live = next_live;
