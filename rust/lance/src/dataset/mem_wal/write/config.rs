@@ -199,6 +199,18 @@ pub struct ShardWriterConfig {
     /// WAL pod). Default: `None`.
     pub warmer: Option<Arc<dyn SsTableWarmer>>,
 
+    /// Delete WAL entries once a flushed MemTable covers their rows.
+    ///
+    /// Without this nothing removes them, and the WAL grows forever. Cleanup runs
+    /// after each MemTable flush; a failure is logged and retried by the next.
+    ///
+    /// Every writer of the shard must agree on this setting. It also makes each
+    /// append re-check the shard's epoch, which costs one manifest lookup and is
+    /// what stops a stale writer from being acknowledged for a deleted slot. Leave
+    /// it off when a [`WalTailer`](super::super::wal::WalTailer) needs the entries.
+    /// Default: false
+    pub delete_flushed_wal: bool,
+
     /// Optional sink for write-path events, currently flush latency. Wired to
     /// the flush handlers; supplied by the consumer (e.g. the WAL pod), which
     /// owns the aggregation Lance would otherwise have to pick for it.
@@ -249,6 +261,7 @@ impl Default for ShardWriterConfig {
             backpressure_log_interval: Duration::from_secs(30),
             stats_log_interval: Some(Duration::from_secs(60)), // 1 minute
             frozen_memtable_grace: Duration::ZERO,
+            delete_flushed_wal: false,
             enable_memtable: true,
             hnsw_params: HashMap::new(),
             index_overrides: HashMap::new(),
@@ -362,6 +375,21 @@ impl ShardWriterConfig {
     /// exceed the maximum query elapsed time — see `frozen_memtable_grace`.
     pub fn with_frozen_memtable_grace(mut self, grace: Duration) -> Self {
         self.frozen_memtable_grace = grace;
+        self
+    }
+
+    /// Set whether WAL entries are deleted once flushed. See
+    /// [`ShardWriterConfig::delete_flushed_wal`].
+    ///
+    /// ```
+    /// use lance::dataset::mem_wal::ShardWriterConfig;
+    /// use uuid::Uuid;
+    ///
+    /// let config = ShardWriterConfig::new(Uuid::new_v4()).with_delete_flushed_wal(true);
+    /// assert!(config.delete_flushed_wal);
+    /// ```
+    pub fn with_delete_flushed_wal(mut self, delete: bool) -> Self {
+        self.delete_flushed_wal = delete;
         self
     }
 

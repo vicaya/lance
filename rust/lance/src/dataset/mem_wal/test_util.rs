@@ -12,7 +12,7 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytes::Bytes;
-use futures::stream::BoxStream;
+use futures::{StreamExt, stream::BoxStream};
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
@@ -28,6 +28,10 @@ use lance_io::object_store::{
 /// Knobs controlling injected write failures, shared with the test.
 #[derive(Debug, Default)]
 pub struct FailControls {
+    /// Fail every delete while set.
+    pub fail_deletes: AtomicBool,
+    /// Fail every shard manifest read while set.
+    pub fail_manifest_reads: AtomicBool,
     /// Hold generation writes while later flushes are queued, then fail a
     /// bounded number of attempts once released. WAL writes remain independent.
     sstable_put_failures: AtomicUsize,
@@ -279,6 +283,11 @@ impl OSObjectStore for FailingObjectStore {
             .lock()
             .unwrap()
             .push(location.to_string());
+        if self.controls.fail_manifest_reads.load(Ordering::SeqCst)
+            && location.as_ref().contains("/manifest/")
+        {
+            return Err(Self::injected_error());
+        }
         self.inner.get_opts(location, options).await
     }
 
@@ -295,6 +304,9 @@ impl OSObjectStore for FailingObjectStore {
         &self,
         locations: BoxStream<'static, OSResult<Path>>,
     ) -> BoxStream<'static, OSResult<Path>> {
+        if self.controls.fail_deletes.load(Ordering::SeqCst) {
+            return Box::pin(locations.map(|_| Err(Self::injected_error())));
+        }
         self.inner.delete_stream(locations)
     }
 

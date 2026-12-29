@@ -1058,7 +1058,7 @@ impl ShardWriter {
             .wal_entry_position_last_seen
             .max(manifest.replay_after_wal_entry_position)
             .saturating_add(1);
-        let wal_appender = Arc::new(WalAppender::with_claimed_epoch(
+        let wal_appender = WalAppender::with_claimed_epoch(
             object_store.clone(),
             base_path.clone(),
             &config.dir_id,
@@ -1070,7 +1070,9 @@ impl ShardWriter {
                 max_retries: config.max_wal_persist_retries,
                 base_delay: config.wal_persist_retry_base_delay,
             },
-        ));
+        )
+        .with_fence_recheck(config.delete_flushed_wal);
+        let wal_appender = Arc::new(wal_appender);
 
         // Fence the predecessor before replay (see `write_fence_sentinel`).
         // Epoch 1 is a fresh shard with no predecessor to fence.
@@ -1335,6 +1337,7 @@ impl ShardWriter {
             stats.clone(),
             config.observer.clone(),
             config.frozen_memtable_grace,
+            config.delete_flushed_wal,
             stop_flush_retries.clone(),
         );
         task_executor.add_handler(

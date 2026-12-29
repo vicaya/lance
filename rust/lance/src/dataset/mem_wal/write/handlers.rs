@@ -350,6 +350,8 @@ pub(super) struct MemTableFlushHandler {
     /// before [`sweep_expired_frozen`] evicts it. See
     /// `ShardWriterConfig::frozen_memtable_grace`.
     grace: Duration,
+    /// See `ShardWriterConfig::delete_flushed_wal`.
+    delete_flushed_wal: bool,
     /// Cancelled by `close`, so a failing flush stops retrying.
     stop_retrying: CancellationToken,
 }
@@ -366,6 +368,7 @@ impl MemTableFlushHandler {
         stats: SharedWriteStats,
         observer: Option<Arc<dyn WalObserver>>,
         grace: Duration,
+        delete_flushed_wal: bool,
         stop_retrying: CancellationToken,
     ) -> Self {
         Self {
@@ -377,6 +380,7 @@ impl MemTableFlushHandler {
             stats,
             observer,
             grace,
+            delete_flushed_wal,
             stop_retrying,
         }
     }
@@ -648,6 +652,16 @@ impl MemTableFlushHandler {
             result.rows_flushed,
             start.elapsed()
         );
+
+        if self.delete_flushed_wal
+            && let Err(error) = self
+                .wal_flusher
+                .wal_appender()
+                .delete_entries_before(result.covered_wal_entry_position)
+                .await
+        {
+            warn!("could not delete flushed WAL entries; the next flush retries: {error}");
+        }
 
         Ok(result)
     }
