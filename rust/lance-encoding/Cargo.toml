@@ -40,7 +40,8 @@ byteorder.workspace = true
 lz4 = { version = "1", optional = true }
 zstd = { version = "0.14", optional = true }
 # The Pcodec spec pins the chunk payload to the format written by pco 1.0.
-pco = { version = "~1.0.4", optional = true }
+# From git, because cargo takes only one 1.x from crates.io and other crates need a newer one.
+pco = { version = "~1.0.4", git = "https://github.com/pcodec/pcodec", tag = "v1.0.4", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["time"] }

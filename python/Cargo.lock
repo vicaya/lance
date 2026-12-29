@@ -1000,8 +1000,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 [[package]]
 name = "better_io"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef0a3155e943e341e557863e69a708999c94ede624e37865c8e2a91b94efa78f"
+source = "git+https://github.com/pcodec/pcodec?tag=v1.0.4#9fa6d040b4fa27ca3d505b328878489f189c04d5"
 
 [[package]]
 name = "bigdecimal"
@@ -2590,8 +2589,7 @@ dependencies = [
 [[package]]
 name = "dtype_dispatch"
 version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab23e69df104e2fd85ee63a533a22d2132ef5975dc6b36f9f3e5a7305e4a8ed7"
+source = "git+https://github.com/pcodec/pcodec?tag=v1.0.4#9fa6d040b4fa27ca3d505b328878489f189c04d5"
 
 [[package]]
 name = "dunce"
@@ -6190,8 +6188,7 @@ dependencies = [
 [[package]]
 name = "pco"
 version = "1.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52f01ab51a847e7002371c2384b2c88f50dd45982cc2764e7997751971f1bfbf"
+source = "git+https://github.com/pcodec/pcodec?tag=v1.0.4#9fa6d040b4fa27ca3d505b328878489f189c04d5"
 dependencies = [
  "better_io",
  "dtype_dispatch",
