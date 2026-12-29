@@ -1379,6 +1379,10 @@ pub struct WalAppender {
     next_entry_position_hint: AtomicU64,
     /// Retry budget for transient persistence failures before self-fencing.
     retry: WalRetryConfig,
+    /// Whether an append re-checks the fence after its PUT lands. Required once
+    /// any writer of the shard deletes entries: a deleted slot no longer makes a
+    /// stale writer's PUT collide.
+    recheck_fence: bool,
 }
 
 impl WalAppender {
@@ -1445,7 +1449,14 @@ impl WalAppender {
             next_entry_position: Mutex::new(WalAppendPosition::Undiscovered),
             next_entry_position_hint: AtomicU64::new(next_entry_position_hint_seed),
             retry,
+            recheck_fence: false,
         }
+    }
+
+    /// Set whether an append re-checks the fence after its PUT lands.
+    pub(crate) fn with_fence_recheck(mut self, recheck: bool) -> Self {
+        self.recheck_fence = recheck;
+        self
     }
 
     /// Shard id.
@@ -1640,6 +1651,9 @@ impl WalAppender {
             }
         }
 
+        if self.recheck_fence {
+            self.confirm_not_fenced(pos).await?;
+        }
         Ok(WalAppendResult {
             shard_id: self.shard_id,
             entry_position: pos,
@@ -1731,6 +1745,9 @@ impl WalAppender {
                 }
             }
         }
+        if self.recheck_fence {
+            self.confirm_not_fenced(pos).await?;
+        }
         let next = pos.checked_add(1).ok_or_else(position_overflow)?;
         *position = WalAppendPosition::Next(next);
         self.next_entry_position_hint.store(next, Ordering::SeqCst);
@@ -1776,6 +1793,76 @@ impl WalAppender {
             expected = remaining;
         }
         Ok(expected.is_empty())
+    }
+
+    /// Re-check the fence for the entry that just landed at `position`.
+    ///
+    /// A successor claims its epoch before it deletes any entry, so a PUT that
+    /// landed in a deleted slot always sees the newer epoch here. An entry whose
+    /// check cannot complete is durable but unconfirmed, so the writer is
+    /// poisoned and replay settles it.
+    async fn confirm_not_fenced(&self, position: u64) -> Result<()> {
+        let mut attempts = 0;
+        loop {
+            match self.check_fenced().await {
+                Ok(()) => return Ok(()),
+                Err(error) if error.fence_reason().is_some() => return Err(error),
+                Err(error) if attempts >= self.retry.max_retries => {
+                    return Err(Error::writer_poisoned(format!(
+                        "could not confirm the epoch of WAL entry {position} for shard {} after \
+                         {attempts} retries; reopen to replay: {error}",
+                        self.shard_id
+                    )));
+                }
+                Err(_) => {
+                    attempts += 1;
+                    tokio::time::sleep(self.retry.backoff(attempts)).await;
+                }
+            }
+        }
+    }
+
+    /// Delete the WAL entries below `keep_from` and return how many were deleted.
+    ///
+    /// `keep_from` must not be past the committed `replay_after_wal_entry_position`.
+    /// Keeping that entry itself leaves the tip probe a place to start. Entries
+    /// already gone are skipped, so an interrupted deletion is finished by the next.
+    pub(crate) async fn delete_entries_before(&self, keep_from: u64) -> Result<usize> {
+        let mut covered = Vec::new();
+        let mut entries = self.storage.list(Some(&self.wal_dir));
+        while let Some(entry) = entries.next().await {
+            let location = entry
+                .map_err(|e| {
+                    Error::io(format!(
+                        "failed to list the WAL of shard {}: {e}",
+                        self.shard_id
+                    ))
+                })?
+                .location;
+            if location
+                .filename()
+                .and_then(parse_bit_reversed_filename)
+                .is_some_and(|position| position < keep_from)
+            {
+                covered.push(location);
+            }
+        }
+        let count = covered.len();
+        let mut deletions = futures::stream::iter(covered)
+            .map(|path| async move {
+                match self.storage.delete(&path).await {
+                    Ok(()) | Err(lance_io::storage::Error::NotFound { .. }) => Ok(()),
+                    Err(error) => Err(Error::io(format!(
+                        "failed to delete WAL entry {path} for shard {}: {error}",
+                        self.shard_id
+                    ))),
+                }
+            })
+            .buffer_unordered(self.storage.io_parallelism());
+        while let Some(deleted) = deletions.next().await {
+            deleted?;
+        }
+        Ok(count)
     }
 
     /// Check that this writer's epoch has not been fenced.
@@ -3678,6 +3765,116 @@ mod tests {
         );
         let err = live.append(vec![batch]).await.unwrap_err();
         assert_eq!(err.fence_reason(), Some(FenceReason::PeerClaimedEpoch));
+    }
+
+    /// Take over a shard whose first writer appended `entries` entries, mark the
+    /// first `flushed` as flushed, and delete the ones below that.
+    async fn take_over_and_delete(
+        store: &Arc<Storage>,
+        base_path: &Path,
+        shard_id: Uuid,
+        flushed: u64,
+    ) -> WalAppender {
+        let successor = WalAppender::open(store.clone(), base_path.clone(), "", shard_id, 0)
+            .await
+            .unwrap();
+        successor.write_fence_sentinel().await.unwrap();
+        let batch = create_test_batch(&create_test_schema(), 1);
+        while successor.next_entry_position_hint() <= flushed {
+            successor.append(vec![batch.clone()]).await.unwrap();
+        }
+        successor
+            .manifest_store
+            .commit_update(successor.writer_epoch(), |current| {
+                lance_index::mem_wal::ShardManifest {
+                    version: current.next_version(),
+                    replay_after_wal_entry_position: flushed,
+                    ..current.clone()
+                }
+            })
+            .await
+            .unwrap();
+        successor.delete_entries_before(flushed).await.unwrap();
+        successor
+    }
+
+    async fn wal_positions(store: &Storage, base_path: &Path, shard_id: Uuid) -> Vec<u64> {
+        let mut positions: Vec<u64> = store
+            .list(Some(&shard_wal_path(base_path, "", &shard_id)))
+            .map(|entry| {
+                parse_bit_reversed_filename(entry.unwrap().location.filename().unwrap()).unwrap()
+            })
+            .collect()
+            .await;
+        positions.sort_unstable();
+        positions
+    }
+
+    #[tokio::test]
+    async fn test_delete_entries_before_keeps_the_boundary_and_the_tip() {
+        let (store, base_path, _temp_dir) = create_local_store().await;
+        let shard_id = Uuid::new_v4();
+        let appender = take_over_and_delete(&store, &base_path, shard_id, 5).await;
+
+        assert_eq!(wal_positions(&store, &base_path, shard_id).await, vec![5]);
+        assert_eq!(appender.delete_entries_before(5).await.unwrap(), 0);
+
+        // Numbering continues past the deleted entries, or replay would skip new ones.
+        let reopened = WalAppender::open(store.clone(), base_path, "", shard_id, 0)
+            .await
+            .unwrap();
+        let batch = create_test_batch(&create_test_schema(), 1);
+        let appended = reopened.append(vec![batch]).await.unwrap();
+        assert_eq!(appended.entry_position, 6);
+    }
+
+    /// A stale writer's PUT cannot collide in a slot whose entry was deleted, so
+    /// only the re-check keeps rows that replay will never read unacknowledged.
+    #[rstest::rstest]
+    #[case::rechecked(true)]
+    #[case::not_rechecked(false)]
+    #[tokio::test]
+    async fn test_stale_writer_in_a_deleted_slot_is_fenced(#[case] recheck: bool) {
+        let (store, base_path, _temp_dir) = create_local_store().await;
+        let shard_id = Uuid::new_v4();
+        let stale = WalAppender::open(store.clone(), base_path.clone(), "", shard_id, 0)
+            .await
+            .unwrap()
+            .with_fence_recheck(recheck);
+        let batch = create_test_batch(&create_test_schema(), 1);
+        stale.append(vec![batch.clone()]).await.unwrap();
+        take_over_and_delete(&store, &base_path, shard_id, 5).await;
+
+        let result = stale.append(vec![batch]).await;
+        if recheck {
+            assert_eq!(
+                result.unwrap_err().fence_reason(),
+                Some(FenceReason::PeerClaimedEpoch)
+            );
+        } else {
+            assert_eq!(result.unwrap().entry_position, 2, "the hazard is real");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_append_is_not_acknowledged_when_the_recheck_fails() {
+        let (store, base_path, controls) = failing_memory_store().await;
+        let shard_id = Uuid::new_v4();
+        let mut appender = WalAppender::open(store, base_path, "", shard_id, 0)
+            .await
+            .unwrap()
+            .with_fence_recheck(true);
+        appender.retry.base_delay = Duration::from_millis(1);
+        let batch = create_test_batch(&create_test_schema(), 1);
+        appender.append(vec![batch.clone()]).await.unwrap();
+
+        controls.fail_manifest_reads.store(true, Ordering::SeqCst);
+        let error = appender.append(vec![batch]).await.unwrap_err();
+        assert_eq!(error.fence_reason(), Some(FenceReason::PersistenceFailure));
+        assert!(
+            error.to_string().contains("could not confirm the epoch"),
+            "{error}"
+        );
     }
 
     /// A live append that takes the tip first pushes the sentinel one past it,

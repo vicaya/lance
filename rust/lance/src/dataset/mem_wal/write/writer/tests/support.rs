@@ -149,6 +149,7 @@ async fn pending_pk_flush_with(
         writer.stats.clone(),
         None,
         Duration::ZERO,
+        writer.config.delete_flushed_wal,
         writer_state.stop_flush_retries.clone(),
     );
     (writer, handler, message, temp)

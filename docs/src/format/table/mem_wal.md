@@ -559,6 +559,9 @@ The garbage collector may remove obsolete SSTables after:
     If garbage collection has removed that WAL file, the stalled writer may write into empty space with an old `writer_epoch`.
     Implementations that garbage collect WAL files must compensate by re-checking fence state after WAL writes, partitioning WAL positions by epoch, or otherwise preventing stale writers from landing at positions that have been garbage collected.
 
+    The Rust writer's `delete_flushed_wal` option takes the first approach: after each MemTable flush it deletes the entries below `replay_after_wal_entry_position`, and it acknowledges an append only after re-reading the shard manifest's `writer_epoch`.
+    Every writer of the shard must enable it.
+
 ## Restore
 
 Restoring a table with a MemWAL to an earlier version is not supported: a restore is rejected when the current or the target version has a MemWAL. A restore rolls back the base table and the MemWAL index (`compacted_sstables`, `index_catchup`) but not shard state: SSTables, WAL entries and MemTables written since remain visible, and SSTables garbage-collected since may leave compacted rows unreadable. Catch-up credit likewise assumes rows a transaction read as deleted stay deleted.

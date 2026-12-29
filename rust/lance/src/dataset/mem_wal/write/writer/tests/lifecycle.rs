@@ -9,6 +9,7 @@ use crate::Dataset;
 use crate::dataset::mem_wal::memtable::CacheConfig;
 use crate::dataset::mem_wal::scanner::{FreshTierWatermark, LsmScanner, ShardSnapshot};
 use crate::dataset::mem_wal::test_util::{failing_memory_store, observable_store_params};
+use crate::dataset::mem_wal::util::shard_wal_path;
 use crate::dataset::mem_wal::wal::apply_index_range;
 use crate::dataset::mem_wal::write::backpressure::{
     Drain, DurabilityCell, DurabilityResult, LocalBackpressureController,
@@ -20,9 +21,11 @@ use arrow_array::{
     Array, DictionaryArray, FixedSizeListArray, Float32Array, Int32Array, StringArray,
 };
 use arrow_schema::{DataType, Field};
+use futures::StreamExt;
 use lance_core::FenceReason;
 use lance_io::storage::StorageRegistry;
 use rstest::rstest;
+use std::sync::atomic::Ordering;
 
 #[tokio::test]
 async fn count_and_membership_follow_the_published_prefix_after_flush() {
@@ -1939,4 +1942,70 @@ async fn test_writer_with_indexes_under_the_ceiling_keeps_accepting_writes() {
     );
 
     writer.close().await.unwrap();
+}
+
+async fn wal_entry_count(store: &Storage, base_path: &Path, shard_id: Uuid) -> usize {
+    store
+        .list(Some(&shard_wal_path(base_path, "", &shard_id)))
+        .count()
+        .await
+}
+
+/// Flushed entries go, unflushed ones stay, and a crash afterwards loses nothing.
+#[tokio::test]
+async fn test_flushed_wal_entries_are_deleted_without_losing_rows() {
+    let (store, base_path, controls) = failing_memory_store().await;
+    let shard_id = Uuid::new_v4();
+    let schema = schema_with_pk();
+    let config = memtable_config_with_pk(shard_id).with_delete_flushed_wal(true);
+    let writer = ShardWriter::open(
+        store.clone(),
+        base_path.clone(),
+        "memory:///",
+        config,
+        schema.clone(),
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    // A failed cleanup must not fail the flush.
+    controls.fail_deletes.store(true, Ordering::SeqCst);
+    for id in 0..5 {
+        writer
+            .put(vec![create_test_batch(&schema, id, 1)])
+            .await
+            .unwrap();
+    }
+    writer.force_freeze_active().await.unwrap();
+    writer.wait_for_flush_drain().await.unwrap();
+    assert_eq!(wal_entry_count(&store, &base_path, shard_id).await, 5);
+
+    // The next flush also clears what the failed cleanup left behind.
+    controls.fail_deletes.store(false, Ordering::SeqCst);
+    for id in 5..8 {
+        writer
+            .put(vec![create_test_batch(&schema, id, 1)])
+            .await
+            .unwrap();
+    }
+    writer.force_freeze_active().await.unwrap();
+    writer.wait_for_flush_drain().await.unwrap();
+    for id in 8..10 {
+        writer
+            .put(vec![create_test_batch(&schema, id, 1)])
+            .await
+            .unwrap();
+    }
+    // Aborting waits for the cleanup but leaves the last two rows only in the WAL.
+    writer.abort().await.unwrap();
+    assert_eq!(
+        wal_entry_count(&store, &base_path, shard_id).await,
+        3,
+        "the last flushed entry and the two unflushed ones"
+    );
+    assert_eq!(
+        rows_after_reopen(&store, &base_path, shard_id, &schema).await,
+        10
+    );
 }
