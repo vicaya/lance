@@ -1091,6 +1091,17 @@ impl InvertedIndex {
 }
 
 impl InvertedIndex {
+    /// The rows that have every one of `tokens`, without ranking them.
+    async fn rows_with_every_token(&self, tokens: &Tokens) -> Result<RoaringTreemap> {
+        let mut rows = RoaringTreemap::new();
+        for partition in &self.partitions {
+            rows |= partition
+                .rows_with_every_token(tokens, &NoOpMetricsCollector)
+                .await?;
+        }
+        Ok(rows)
+    }
+
     /// The one remap implementation: the legacy `remap` (an in-memory
     /// mapping, borrowed as a synchronous translator) and `remap_streaming`
     /// both come here, so neither copies a map nor delegates to the other.
@@ -1134,14 +1145,18 @@ impl ScalarIndex for InvertedIndex {
                 if tokens.is_empty() {
                     return Ok(SearchResult::at_least(RowAddrTreeMap::new()));
                 }
-                let records = self.do_search(tokens).await?;
-                let row_ids = records
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<UInt64Array>()
-                    .unwrap();
-                let row_ids = row_ids.iter().flatten().collect_vec();
-                Ok(SearchResult::at_most(RowAddrTreeMap::from_iter(row_ids)))
+                let rows = if self.is_legacy() {
+                    let records = self.do_search(tokens).await?;
+                    let row_ids = records.column(0).as_primitive::<UInt64Type>();
+                    RowAddrTreeMap::from_iter(row_ids.values().iter().copied())
+                } else {
+                    RowAddrTreeMap::from(self.rows_with_every_token(&tokens).await?)
+                };
+                Ok(if self.params.splits_like_contains_tokens() {
+                    SearchResult::exact(rows)
+                } else {
+                    SearchResult::at_most(rows)
+                })
             }
         }
     }

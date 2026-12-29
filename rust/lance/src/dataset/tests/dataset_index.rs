@@ -26,6 +26,7 @@ use crate::utils::test::{copy_test_data_to_tmp, covering};
 use crate::{Dataset, Error, Result};
 use lance_arrow::FixedSizeListArrayExt;
 
+use crate::dataset::scanner::AggregateExpr;
 use crate::dataset::write::{WriteMode, WriteParams};
 use crate::index::scalar::load_scalar_segment_params;
 use crate::index::{DatasetIndexExt, loading::DatasetIndexInternalExt};
@@ -10245,6 +10246,78 @@ async fn test_existing_ngram_index_with_positions_keeps_working(
 /// query parser does not see the index's custom stop words: 'cat' reaches the
 /// index, which drops it, and 'a' is dropped by the parser but not the index.
 /// Both must match the rows the scan matches.
+/// An index that keeps every token as it is answers `contains_tokens` alone,
+/// except for a negated filter, because rows without text are not in the index.
+#[tokio::test]
+async fn test_count_contains_tokens_from_exact_index() {
+    let texts = [
+        Some("Disk full"),
+        None,
+        Some("disk_full, disk"),
+        Some(""),
+        Some("disk"),
+        Some("naïve 日本 disk"),
+    ];
+    let batch = |texts: &[Option<&str>]| {
+        arrow_array::record_batch!(("text", Utf8, texts.to_vec())).unwrap()
+    };
+    let write = |texts: &[Option<&str>], mode| {
+        let batch = batch(texts);
+        let schema = batch.schema();
+        let params = WriteParams {
+            mode,
+            max_rows_per_file: 2,
+            ..Default::default()
+        };
+        (RecordBatchIterator::new([Ok(batch)], schema), params)
+    };
+    let dir = TempStrDir::default();
+    let (reader, params) = write(&texts, WriteMode::Create);
+    let mut dataset = Dataset::write(reader, &dir, Some(params)).await.unwrap();
+    let params = InvertedIndexParams::default()
+        .max_token_length(None)
+        .lower_case(false)
+        .stem(false)
+        .remove_stop_words(false)
+        .ascii_folding(false);
+    dataset
+        .create_index(&["text"], IndexType::Inverted, None, &params, true)
+        .await
+        .unwrap();
+
+    let count = |dataset: Dataset, filter: &'static str| async move {
+        dataset.count_rows(Some(filter.to_string())).await.unwrap()
+    };
+    let mut scanner = dataset.scan();
+    scanner.filter("contains_tokens(text, 'disk')").unwrap();
+    scanner
+        .aggregate(AggregateExpr::builder().count_star().build())
+        .unwrap();
+    let plan = scanner.explain_plan(true).await.unwrap();
+    assert_contains!(&plan, "CountFromMask");
+
+    for (filter, expected) in [
+        ("contains_tokens(text, 'disk')", 3),
+        ("contains_tokens(text, 'Disk')", 1),
+        ("contains_tokens(text, 'full disk')", 1),
+        ("contains_tokens(text, '日本')", 1),
+        ("contains_tokens(text, 'dis')", 0),
+        ("NOT contains_tokens(text, 'disk')", 2),
+    ] {
+        assert_eq!(count(dataset.clone(), filter).await, expected, "{filter}");
+    }
+
+    // a deleted row and rows that are not in the index yet
+    dataset.delete("text = 'disk'").await.unwrap();
+    let (reader, params) = write(&[Some("disk 2"), None], WriteMode::Append);
+    let dataset = Dataset::write(reader, &dir, Some(params)).await.unwrap();
+    assert_eq!(
+        count(dataset.clone(), "contains_tokens(text, 'disk')").await,
+        3
+    );
+    assert_eq!(count(dataset, "NOT contains_tokens(text, 'disk')").await, 2);
+}
+
 #[tokio::test]
 async fn test_sql_contains_tokens_custom_stop_words_on_legacy_storage() {
     let text_col = Arc::new(StringArray::from(vec![

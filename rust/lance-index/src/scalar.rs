@@ -617,6 +617,11 @@ impl AnyQuery for TokenQuery {
             None => false,
         }
     }
+
+    fn reports_null_rows(&self) -> bool {
+        // rows without text are not in the index
+        false
+    }
 }
 
 /// Compute the lexicographically next prefix by incrementing the last character's code point.
