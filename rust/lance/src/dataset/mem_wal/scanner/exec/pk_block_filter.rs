@@ -27,6 +27,7 @@
 //! Already-blocked rows are dropped from the key set before probing older
 //! generations, preserving the per-row short-circuit.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
@@ -34,7 +35,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use arrow::compute::filter_record_batch;
-use arrow_array::{BooleanArray, RecordBatch};
+use arrow_array::{Array, BooleanArray, RecordBatch, StringArray, UInt32Array};
 use arrow_buffer::BooleanBuffer;
 use arrow_schema::{Schema, SchemaRef};
 use datafusion::common::ScalarValue;
@@ -64,6 +65,8 @@ pub struct PkBlockFilterExec {
     blocked: Vec<GenMembership>,
     /// Target neighbor count, used only to warn on a per-source under-fetch.
     k: usize,
+    /// When set, only these keys can be in more than one generation.
+    repeated_keys: Option<Arc<HashSet<ScalarValue>>>,
     properties: Arc<PlanProperties>,
 }
 
@@ -86,8 +89,15 @@ impl PkBlockFilterExec {
             pk_columns,
             blocked,
             k,
+            repeated_keys: None,
             properties,
         }
+    }
+
+    /// Probe only rows with one of these keys and keep every other row.
+    pub fn with_repeated_keys(mut self, keys: Option<Arc<HashSet<ScalarValue>>>) -> Self {
+        self.repeated_keys = keys;
+        self
     }
 }
 
@@ -141,12 +151,15 @@ impl ExecutionPlan for PkBlockFilterExec {
                 "PkBlockFilterExec requires exactly one child".to_string(),
             ));
         }
-        Ok(Arc::new(Self::new(
-            children[0].clone(),
-            self.pk_columns.clone(),
-            self.blocked.clone(),
-            self.k,
-        )))
+        Ok(Arc::new(
+            Self::new(
+                children[0].clone(),
+                self.pk_columns.clone(),
+                self.blocked.clone(),
+                self.k,
+            )
+            .with_repeated_keys(self.repeated_keys.clone()),
+        ))
     }
 
     fn execute(
@@ -171,6 +184,7 @@ impl ExecutionPlan for PkBlockFilterExec {
                 pk_indices,
                 blocked: self.blocked.clone(),
                 has_on_disk,
+                repeated_keys: self.repeated_keys.clone(),
             }),
             k: self.k,
             schema,
@@ -206,6 +220,7 @@ struct FilterConfig {
     blocked: Vec<GenMembership>,
     /// Whether any membership needs an async on-disk probe.
     has_on_disk: bool,
+    repeated_keys: Option<Arc<HashSet<ScalarValue>>>,
 }
 
 struct PkBlockFilterStream {
@@ -455,6 +470,62 @@ fn filter_batch_in_memory(
     apply_block_mask(batch, &blocked_row, blocked_count)
 }
 
+/// The rows of `batch` whose key is one of `wanted`.
+fn rows_with_keys(
+    batch: &RecordBatch,
+    pk_indices: &[usize],
+    wanted: &HashSet<ScalarValue>,
+) -> DFResult<Vec<usize>> {
+    let [index] = pk_indices else {
+        return Err(DataFusionError::Internal(
+            "repeated keys need a primary key of one column".to_string(),
+        ));
+    };
+    let column = batch.column(*index);
+    if let Some(column) = column.as_any().downcast_ref::<StringArray>() {
+        let wanted: HashSet<&str> = wanted
+            .iter()
+            .filter_map(|key| key.try_as_str().flatten())
+            .collect();
+        return Ok((0..column.len())
+            .filter(|&row| column.is_valid(row) && wanted.contains(column.value(row)))
+            .collect());
+    }
+    let mut rows = Vec::new();
+    for row in 0..column.len() {
+        if wanted.contains(&ScalarValue::try_from_array(column, row)?) {
+            rows.push(row);
+        }
+    }
+    Ok(rows)
+}
+
+/// Like [`filter_batch_with_indices`], but looks up only the rows whose key is
+/// one of `repeated_keys`.
+async fn filter_repeated_keys(
+    batch: RecordBatch,
+    pk_indices: &[usize],
+    blocked: &[GenMembership],
+    repeated_keys: &HashSet<ScalarValue>,
+) -> DFResult<RecordBatch> {
+    let rows = rows_with_keys(&batch, pk_indices, repeated_keys)?;
+    if rows.is_empty() {
+        return Ok(batch);
+    }
+    let to_df = |e: lance_core::Error| DataFusionError::Execution(e.to_string());
+    let taken = UInt32Array::from_iter_values(rows.iter().map(|&row| row as u32));
+    let probed = arrow_select::take::take_record_batch(&batch.project(pk_indices)?, &taken)?;
+    let probed_indices: Vec<usize> = (0..pk_indices.len()).collect();
+    let keys = on_disk_pk_keys(&probed, &probed_indices).map_err(to_df)?;
+    let mask = probe_blocked_keys(&keys, blocked).await.map_err(to_df)?;
+    let mut blocked_row = vec![false; batch.num_rows()];
+    for (&row, &is_blocked) in rows.iter().zip(&mask) {
+        blocked_row[row] = is_blocked;
+    }
+    let blocked_count = mask.iter().filter(|&&is_blocked| is_blocked).count();
+    apply_block_mask(batch, &blocked_row, blocked_count)
+}
+
 /// Keep only the rows no newer-gen membership contains. Async because SSTables
 /// are probed against their on-disk PK BTree.
 pub(in crate::dataset::mem_wal::scanner) async fn filter_batch(
@@ -494,7 +565,7 @@ impl Stream for PkBlockFilterStream {
             match this.input.poll_next_unpin(cx) {
                 Poll::Ready(Some(Ok(batch))) => {
                     this.input_seen += batch.num_rows();
-                    if !this.config.has_on_disk {
+                    if !this.config.has_on_disk && this.config.repeated_keys.is_none() {
                         // Pure in-memory membership: filter synchronously without
                         // boxing a `'static` future per batch.
                         match filter_batch_in_memory(
@@ -512,8 +583,13 @@ impl Stream for PkBlockFilterStream {
                     let config = this.config.clone();
                     this.pending = Some(
                         async move {
-                            filter_batch_with_indices(batch, &config.pk_indices, &config.blocked)
-                                .await
+                            let (keys, blocked) = (&config.pk_indices, &config.blocked);
+                            match &config.repeated_keys {
+                                Some(repeated) => {
+                                    filter_repeated_keys(batch, keys, blocked, repeated).await
+                                }
+                                None => filter_batch_with_indices(batch, keys, blocked).await,
+                            }
                         }
                         .boxed(),
                     );

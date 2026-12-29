@@ -3,9 +3,11 @@
 
 //! Query planner for LSM scanner.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, Schema, SchemaRef, SortOptions};
+use datafusion::common::ScalarValue;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::sorts::sort::SortExec;
@@ -124,6 +126,8 @@ pub struct LsmScanPlanner {
     is_prefix_count: bool,
     count_caller: Option<watch::Receiver<()>>,
     nested_btree: Option<NestedBTree>,
+    /// See [`super::LsmScanner::with_append_only`].
+    repeated_keys: Option<Arc<HashSet<ScalarValue>>>,
 }
 
 /// Source scans (one per base table, flushed generation and memtable) built
@@ -153,7 +157,162 @@ impl LsmScanPlanner {
             is_prefix_count: false,
             count_caller: None,
             nested_btree: None,
+            repeated_keys: None,
         }
+    }
+
+    /// See [`super::LsmScanner::with_append_only`].
+    pub fn with_append_only(mut self, repeated_keys: Option<Arc<HashSet<ScalarValue>>>) -> Self {
+        self.repeated_keys = repeated_keys;
+        self
+    }
+
+    /// Whether a row can be in more than one source, so that its older copies
+    /// have to be looked for.
+    fn may_repeat(&self) -> bool {
+        self.repeated_keys.as_ref().is_none_or(|k| !k.is_empty())
+    }
+
+    /// A key of another type would never match, and its older copies would be
+    /// returned.
+    fn check_repeated_keys(&self) -> Result<()> {
+        let Some(keys) = &self.repeated_keys else {
+            return Ok(());
+        };
+        let [key_column] = self.pk_columns.as_slice() else {
+            return Err(Error::invalid_input(format!(
+                "with_append_only needs a primary key of one column, but it is {:?}",
+                self.pk_columns
+            )));
+        };
+        let expected = self.base_schema.field_with_name(key_column)?.data_type();
+        match keys.iter().find(|key| key.data_type() != *expected) {
+            Some(key) => Err(Error::invalid_input(format!(
+                "with_append_only got the {} key {key}, but the primary key {key_column} is {expected}",
+                key.data_type()
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Only the search for older copies reads the key.
+    fn scanned_keys(&self) -> &[String] {
+        if self.may_repeat() {
+            &self.pk_columns
+        } else {
+            &[]
+        }
+    }
+
+    async fn block_lists(
+        &self,
+        sources: &[LsmDataSource],
+    ) -> Result<super::block_list::SourceBlockLists> {
+        if !self.may_repeat() {
+            return Ok(Default::default());
+        }
+        self.check_repeated_keys()?;
+        // `Box::pin` keeps the future off `clippy::large_futures`.
+        Box::pin(super::block_list::source_block_lists(
+            sources,
+            &self.pk_columns,
+            self.session.as_ref(),
+            self.store_params.as_ref(),
+            self.sstable_cache.as_ref(),
+        ))
+        .await
+    }
+
+    /// Count the rows of an append-only table. A source that no newer one
+    /// repeats is counted like an ordinary table, which its indexes can answer
+    /// without reading rows.
+    pub async fn count_append_only(&self, filter: Option<&Expr>) -> Result<u64> {
+        let sources = self.collector.collect_uncompacted().await?;
+        let block_lists = self.block_lists(&sources).await?;
+        let counts = sources.iter().map(|source| {
+            let blocked = block_lists
+                .get(&(source.shard_id(), source.generation()))
+                .cloned();
+            Box::pin(self.count_source(source, filter, blocked))
+                as futures::future::BoxFuture<'_, Result<u64>>
+        });
+        let counts: Vec<_> = counts.collect();
+        futures::stream::iter(counts)
+            .buffer_unordered(SOURCE_SCAN_BUILD_CONCURRENCY)
+            .try_fold(0, |total, count| async move { Ok(total + count) })
+            .await
+    }
+
+    async fn count_source(
+        &self,
+        source: &LsmDataSource,
+        filter: Option<&Expr>,
+        blocked: Option<Vec<super::block_list::GenMembership>>,
+    ) -> Result<u64> {
+        if blocked.is_none()
+            && let Some(count) = self.count_as_table(source, filter).await?
+        {
+            return Ok(count);
+        }
+        let mut plan = self
+            .build_source_scan(source, Some(&[]), filter, None)
+            .await?;
+        if let Some(blocked) = blocked {
+            plan = Arc::new(
+                PkBlockFilterExec::new(plan, self.pk_columns.clone(), blocked, 0)
+                    .with_repeated_keys(self.repeated_keys.clone()),
+            );
+        }
+        lance_datafusion::exec::execute_plan(plan, Default::default())?
+            .try_fold(0, |count, batch| async move {
+                Ok(count + batch.num_rows() as u64)
+            })
+            .await
+            .map_err(|e| Error::io(format!("Failed to count rows: {}", e)))
+    }
+
+    /// `None` when the source is in memory, or is older than a change of the
+    /// schema that the filter depends on.
+    async fn count_as_table(
+        &self,
+        source: &LsmDataSource,
+        filter: Option<&Expr>,
+    ) -> Result<Option<u64>> {
+        // A nested column filter needs the rewriting that only a scan does.
+        if self.nested_btree.is_some() {
+            return Ok(None);
+        }
+        let (dataset, stored_filter) = match source {
+            LsmDataSource::ActiveMemTable { .. } => return Ok(None),
+            LsmDataSource::BaseTable { dataset } => (dataset.clone(), filter.cloned()),
+            LsmDataSource::SsTable { path, .. } => {
+                let dataset = open_sstable(
+                    path,
+                    self.session.as_ref(),
+                    self.store_params.as_ref(),
+                    self.sstable_cache.as_ref(),
+                    self.warmer.as_ref(),
+                )
+                .await?;
+                let mut generation = GenerationRead::new(
+                    dataset.schema(),
+                    &self.identity_schema,
+                    &self.pk_columns,
+                    vec![],
+                );
+                let (stored_filter, above) = generation.split_filter(filter);
+                if above.is_some() {
+                    return Ok(None);
+                }
+                (dataset, stored_filter)
+            }
+        };
+        let mut scanner = dataset.scan();
+        if let Some(filter) = stored_filter {
+            scanner.filter_expr(filter);
+        }
+        scanner.empty_project()?;
+        Ok(Some(scanner.count_rows().await?))
     }
 
     /// See [`super::LsmScanner::with_memtable_filter_indexes`].
@@ -258,15 +417,7 @@ impl LsmScanPlanner {
 
         // Cross-generation block-list keyed by source: a hit drops any row
         // whose PK lives in a newer generation, applied before the union.
-        // `Box::pin` keeps the future off `clippy::large_futures`.
-        let block_lists = Box::pin(super::block_list::source_block_lists(
-            &sources,
-            &self.pk_columns,
-            self.session.as_ref(),
-            self.store_params.as_ref(),
-            self.sstable_cache.as_ref(),
-        ))
-        .await?;
+        let block_lists = self.block_lists(&sources).await?;
 
         // Reverse so the union lists the newest generation first. Dedup
         // correctness comes from the per-source dedup and the cross-gen
@@ -336,12 +487,10 @@ impl LsmScanPlanner {
             // Plain scans refill exactly, so keep the approximate-search
             // under-fetch warning disabled with k = 0.
             let scan = match blocked {
-                Some(set) if !self.pk_columns.is_empty() => Arc::new(PkBlockFilterExec::new(
-                    scan,
-                    self.pk_columns.clone(),
-                    set,
-                    0,
-                ))
+                Some(set) if !self.pk_columns.is_empty() => Arc::new(
+                    PkBlockFilterExec::new(scan, self.pk_columns.clone(), set, 0)
+                        .with_repeated_keys(self.repeated_keys.clone()),
+                )
                     as Arc<dyn ExecutionPlan>,
                 _ => scan,
             };
@@ -461,10 +610,15 @@ impl LsmScanPlanner {
         with_memtable_gen: bool,
         keep_row_address: bool,
     ) -> Result<SchemaRef> {
+        // An append-only scan returns only the columns asked for.
+        let key_columns: &[String] = match self.repeated_keys {
+            Some(_) => &[],
+            None => &self.pk_columns,
+        };
         let canonical = canonical_output_schema(
             projection,
             &self.base_schema,
-            &self.pk_columns,
+            key_columns,
             false, // no _distance
         )?;
         let mut fields: Vec<Arc<Field>> = canonical.fields().iter().cloned().collect();
@@ -504,14 +658,14 @@ impl LsmScanPlanner {
         filter: Option<&Expr>,
         fetch: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let scanned_keys = self.scanned_keys();
         match source {
             LsmDataSource::BaseTable { dataset } => {
                 // Use Lance Scanner
                 let mut scanner = dataset.scan();
 
                 // Project columns + _rowaddr (needed for dedup)
-                let cols =
-                    build_scanner_projection(projection, &self.base_schema, &self.pk_columns);
+                let cols = build_scanner_projection(projection, &self.base_schema, scanned_keys);
                 // Resolve against the *source* schema so a nested path narrows the
                 // struct rather than flattening it; expressions cannot express a
                 // partial nested projection, only a schema can.
@@ -559,7 +713,7 @@ impl LsmScanPlanner {
                 // file is only asked for columns it has. A column it never had
                 // is filled in after the scan.
                 let asked_for =
-                    build_scanner_projection(projection, &self.base_schema, &self.pk_columns);
+                    build_scanner_projection(projection, &self.base_schema, scanned_keys);
                 let mut generation = GenerationRead::new(
                     dataset.schema(),
                     &self.identity_schema,
@@ -588,7 +742,9 @@ impl LsmScanPlanner {
                 // before deletes existed lacks the column, so nothing is folded
                 // and there is nothing to drop.
                 let folded;
-                let effective: Option<&Expr> = if dataset.schema().field(TOMBSTONE).is_some() {
+                let effective: Option<&Expr> = if self.repeated_keys.is_none()
+                    && dataset.schema().field(TOMBSTONE).is_some()
+                {
                     folded = fold_not_tombstone(stored_filter.as_ref());
                     Some(&folded)
                 } else {
@@ -670,8 +826,7 @@ impl LsmScanPlanner {
                     schema.clone(),
                     *visible_batch_count,
                 );
-                let cols =
-                    build_scanner_projection(projection, &self.base_schema, &self.pk_columns);
+                let cols = build_scanner_projection(projection, &self.base_schema, scanned_keys);
 
                 // Before the projection, which may name no column at all.
                 scanner.with_row_address();
@@ -820,7 +975,7 @@ mod tests {
 /// - Both with and without BTree index optimization
 #[cfg(test)]
 mod integration_tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 
     use arrow_array::cast::AsArray;
@@ -848,6 +1003,7 @@ mod integration_tests {
     use crate::dataset::write::merge_insert::{MergeInsertBuilder, WhenMatched, WhenNotMatched};
     use crate::dataset::{Dataset, WriteParams};
     use crate::utils::test::assert_plan_node_equals;
+    use lance_core::Error;
     use lance_core::datatypes::Schema as LanceSchema;
 
     /// Create test schema with id as primary key.
@@ -3294,6 +3450,93 @@ mod integration_tests {
                 "count_rows, {filter}, offset {offset:?}"
             );
         }
+    }
+
+    /// Naming the repeated keys must not change an answer, and naming more keys
+    /// than are repeated must not either.
+    #[tokio::test]
+    async fn test_append_only_answers_like_a_full_check() {
+        let (base, shards, active, pk_columns, _temp_path) = setup_multi_level_lsm().await;
+        let (shard_id, memtables) = active.unwrap();
+        let repeated: HashSet<ScalarValue> = [3, 4, 5, 6, 99].map(ScalarValue::from).into();
+        let repeated = Arc::new(repeated);
+        for with_base in [true, false] {
+            let scanner = || {
+                let scanner = if with_base {
+                    LsmScanner::new(base.clone(), shards.clone(), pk_columns.clone())
+                } else {
+                    LsmScanner::without_base_table(
+                        create_pk_schema(),
+                        base.uri(),
+                        shards.clone(),
+                        pk_columns.clone(),
+                    )
+                };
+                scanner.with_in_memory_memtables(shard_id, memtables.clone())
+            };
+            for filter in [
+                None,
+                Some("name LIKE 'gen%'"),
+                Some("id > 3"),
+                Some("id = 4"),
+            ] {
+                let filtered = |scanner: LsmScanner| match filter {
+                    Some(filter) => scanner.filter(filter).unwrap(),
+                    None => scanner,
+                };
+                let names = |batch: RecordBatch| {
+                    let names = batch["name"].as_string::<i32>().iter().flatten();
+                    let mut names = names.map(str::to_string).collect::<Vec<_>>();
+                    names.sort();
+                    names
+                };
+                let full = filtered(scanner()).project(&["name"]).unwrap();
+                let full = names(full.try_into_batch().await.unwrap());
+                let append_only = filtered(scanner())
+                    .with_append_only(repeated.clone())
+                    .project(&["name"])
+                    .unwrap();
+                let context = format!("filter {filter:?}, with_base {with_base}");
+                assert_eq!(
+                    append_only.count_rows().await.unwrap(),
+                    full.len() as u64,
+                    "{context}"
+                );
+                let batch = append_only.try_into_batch().await.unwrap();
+                assert_eq!(batch.num_columns(), 1, "{context}");
+                assert_eq!(names(batch), full, "{context}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_append_only_rejects_keys_of_another_type() {
+        let (base, shards, _, pk_columns, _temp_path) = setup_multi_level_lsm().await;
+        let scanner = LsmScanner::new(base, shards, pk_columns)
+            .with_append_only(Arc::new([ScalarValue::from(3_i64)].into()));
+        let error = scanner.count_rows().await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("got the Int64 key 3"), "{error}");
+        assert!(scanner.create_plan().await.is_err());
+    }
+
+    /// Without repeated keys, no source is searched for newer copies and the key
+    /// is not read.
+    #[tokio::test]
+    async fn test_append_only_without_repeated_keys_skips_the_check() {
+        let (base, shards, _, pk_columns, _temp_path) = setup_multi_level_lsm().await;
+        let scanner = LsmScanner::new(base, shards, pk_columns)
+            .with_append_only(Default::default())
+            .project(&["name"])
+            .unwrap();
+        // the 5, 2 and 3 rows of the sources, some of which do repeat keys
+        assert_eq!(scanner.count_rows().await.unwrap(), 10);
+        let plan = scanner.create_plan().await.unwrap();
+        let plan = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(true)
+            .to_string();
+        assert!(!plan.contains("PkBlockFilterExec"), "{plan}");
+        assert_eq!(plan.matches("projection=[name]").count(), 3, "{plan}");
     }
 
     #[tokio::test]
