@@ -28,6 +28,7 @@ use crate::utils::test::{copy_test_data_to_tmp, covering};
 use crate::{Dataset, Error, Result};
 use lance_arrow::FixedSizeListArrayExt;
 
+use crate::dataset::scanner::AggregateExpr;
 use crate::dataset::write::{WriteMode, WriteParams};
 use crate::index::scalar::load_scalar_segment_params;
 use crate::index::{DatasetIndexExt, loading::DatasetIndexInternalExt};

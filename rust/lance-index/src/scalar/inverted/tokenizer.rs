@@ -1417,6 +1417,18 @@ impl InvertedIndexParams {
         }
     }
 
+    /// Whether the index has the same tokens as `contains_tokens` sees, so that its
+    /// matches need no second look at the text.
+    pub(crate) fn splits_like_contains_tokens(&self) -> bool {
+        self.base_tokenizer == "simple"
+            && matches!(self.lance_tokenizer.as_deref(), None | Some("text"))
+            && self.max_token_length.is_none()
+            && !self.lower_case
+            && !self.stem
+            && !self.remove_stop_words
+            && !self.ascii_folding
+    }
+
     fn stop_word_filter(&self) -> Result<StopWordFilter> {
         match &self.custom_stop_words {
             Some(words) => Ok(StopWordFilter::remove(words.iter().cloned())),

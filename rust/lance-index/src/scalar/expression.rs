@@ -1537,6 +1537,12 @@ impl FtsQueryParser {
         self
     }
 
+    fn is_exact(&self) -> bool {
+        self.tokenizer_params
+            .as_ref()
+            .is_some_and(|params| params.splits_like_contains_tokens())
+    }
+
     fn has_index_tokens(&self, query: &str) -> bool {
         let Some(params) = &self.tokenizer_params else {
             return true;
@@ -1595,14 +1601,15 @@ impl ScalarQueryParser for FtsQueryParser {
             && self.has_index_tokens(&scalar_str)
         {
             let query = TokenQuery::TokensContains(scalar_str);
-            // The index tokenizer can lowercase, fold and drop stop words, so
-            // its rows are candidates the scan still has to check.
+            // Unless it is exact, the index tokenizer can lowercase, fold and
+            // drop stop words, so its rows are candidates the scan still has
+            // to check.
             return Some(IndexedExpression::index_query_with_recheck(
                 column.to_string(),
                 self.index_name.clone(),
                 self.index_type.clone(),
                 Arc::new(query),
-                true,
+                !self.is_exact(),
             ));
         }
         None

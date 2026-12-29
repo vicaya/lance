@@ -876,6 +876,45 @@ impl InvertedPartition {
         Ok((num_rows, row_freqs))
     }
 
+    /// The rows that have every one of `tokens`, without ranking them.
+    pub(super) async fn rows_with_every_token(
+        &self,
+        tokens: &Tokens,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<RoaringTreemap> {
+        let ids: Option<HashSet<u32>> = (0..tokens.len())
+            .map(|i| self.map(tokens.get_token(i)))
+            .collect();
+        let Some(ids) = ids else {
+            return Ok(RoaringTreemap::new());
+        };
+        let mut postings = Vec::with_capacity(ids.len());
+        for id in ids {
+            postings.push(self.inverted_list.posting_list(id, false, metrics).await?);
+        }
+        let io_stats = metrics.io_stats().map(|s| s.recorder());
+        let docs = self.docs.address_keyed_with_io_stats(io_stats).await?;
+        spawn_cpu(move || {
+            let mut matches: Option<roaring::RoaringBitmap> = None;
+            for posting in &postings {
+                let docs = posting.iter().map(|(doc, _, _)| doc as u32).collect();
+                matches = Some(match matches {
+                    Some(so_far) => so_far & docs,
+                    None => docs,
+                });
+            }
+            Result::Ok(
+                matches
+                    .into_iter()
+                    .flatten()
+                    .map(|doc| docs.row_address(doc))
+                    .filter(|address| *address != RowAddress::TOMBSTONE_ROW)
+                    .collect(),
+            )
+        })
+        .await
+    }
+
     /// This partition's share of `stale_rows`, counted the same way
     /// [`Self::row_stats_for_terms`] counts the whole partition, so the caller can
     /// subtract one from the other.
