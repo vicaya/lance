@@ -892,6 +892,7 @@ impl InvertedPartition {
         for id in ids {
             postings.push(self.inverted_list.posting_list(id, false, metrics).await?);
         }
+        metrics.record_comparisons(postings.iter().map(|posting| posting.len()).sum());
         let io_stats = metrics.io_stats().map(|s| s.recorder());
         let docs = self.docs.address_keyed_with_io_stats(io_stats).await?;
         spawn_cpu(move || {
