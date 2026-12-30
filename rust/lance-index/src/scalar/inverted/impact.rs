@@ -21,6 +21,12 @@ const SMALL_FRONTIER_FREQ_LIMIT: usize = 256;
 /// quantized `u8` document-length code; the common `norm_delta == 1` case needs
 /// no norm byte.
 ///
+/// `doc_up_to` is the last doc of the block, except in a list of one block. No
+/// other block follows there, so any later doc is a valid end, and the entries
+/// hold the largest doc id with an equally long varint. Rare terms then share
+/// the same few entries, which compress well. A block of consecutive docs keeps
+/// its last doc, because conjunctions recognize dense blocks by it.
+///
 /// Clones share one immutable allocation: every query takes its own view of
 /// each posting list it reads, so a clone must not copy the Arrow array or the
 /// derived state.
@@ -403,8 +409,17 @@ impl ImpactSkipDataBuilder {
     }
 
     pub fn append_block(&mut self, docs: &[(u32, u32, u32)]) -> Result<()> {
-        let bytes = encode_impact_entry(docs)?;
-        self.entries.append_value(bytes.as_slice());
+        last_doc(docs)?;
+        // The first block waits in `level1_docs`, because its entry depends on
+        // whether another block follows.
+        if self.level0_len == 1 {
+            let first = encode_impact_entry(self.level1_docs.as_slice())?;
+            self.entries.append_value(first.as_slice());
+        }
+        if self.level0_len > 0 {
+            let bytes = encode_impact_entry(docs)?;
+            self.entries.append_value(bytes.as_slice());
+        }
         self.level0_len += 1;
         self.level1_docs.extend_from_slice(docs);
         if self.level0_len.is_multiple_of(IMPACT_LEVEL1_BLOCKS) {
@@ -414,6 +429,12 @@ impl ImpactSkipDataBuilder {
     }
 
     pub fn finish(mut self) -> Result<ImpactSkipData> {
+        if self.level0_len == 1 {
+            let entry = encode_single_block_entry(self.level1_docs.as_slice())?;
+            self.entries.append_value(entry.as_slice());
+            self.entries.append_value(entry.as_slice());
+            return ImpactSkipData::new(self.entries.finish(), self.level0_len);
+        }
         if !self.level1_docs.is_empty() {
             self.flush_level1()?;
         }
@@ -442,15 +463,34 @@ pub fn build_impact_skip_data(blocks: &[Vec<(u32, u32, u32)>]) -> Result<ImpactS
 }
 
 fn encode_impact_entry(docs: &[(u32, u32, u32)]) -> Result<Vec<u8>> {
-    if docs.is_empty() {
-        return Err(Error::index(
-            "cannot encode an empty impact entry".to_owned(),
-        ));
-    }
-    let doc_up_to = docs
-        .last()
+    encode_entry_up_to(docs, last_doc(docs)?)
+}
+
+/// Encode the entry of a list's only block. See [`ImpactSkipData`].
+fn encode_single_block_entry(docs: &[(u32, u32, u32)]) -> Result<Vec<u8>> {
+    let last = last_doc(docs)?;
+    let first = docs.first().map_or(last, |(doc_id, _, _)| *doc_id);
+    let is_dense = docs.len() > 1 && last.abs_diff(first) as usize == docs.len() - 1;
+    encode_entry_up_to(docs, if is_dense { last } else { open_doc_up_to(last) })
+}
+
+fn last_doc(docs: &[(u32, u32, u32)]) -> Result<u32> {
+    docs.last()
         .map(|(doc_id, _, _)| *doc_id)
-        .expect("non-empty impact entry was validated above");
+        .ok_or_else(|| Error::index("cannot encode an empty impact entry".to_owned()))
+}
+
+/// The largest doc id whose varint is as long as that of `doc_id`. `u32::MAX`
+/// marks malformed entries, so it is never the result for another doc id.
+fn open_doc_up_to(doc_id: u32) -> u32 {
+    [7, 14, 21, 28]
+        .into_iter()
+        .map(|bits| (1u32 << bits) - 1)
+        .find(|largest| doc_id <= *largest)
+        .unwrap_or_else(|| doc_id.max(u32::MAX - 1))
+}
+
+fn encode_entry_up_to(docs: &[(u32, u32, u32)], doc_up_to: u32) -> Result<Vec<u8>> {
     let frontier = quantized_impact_frontier(docs);
     let pair_count = u32::try_from(frontier.len()).map_err(|_| {
         Error::index("impact frontier too large to encode as u32 pair count".to_string())
@@ -718,6 +758,52 @@ mod tests {
         fn doc_weight_cache_key(&self) -> Option<u64> {
             Some(self.key)
         }
+    }
+
+    #[test]
+    fn open_doc_up_to_keeps_the_varint_length() {
+        for (doc_id, expected) in [
+            (0, 127),
+            (127, 127),
+            (128, (1 << 14) - 1),
+            (1 << 14, (1 << 21) - 1),
+            (1 << 21, (1 << 28) - 1),
+            (1 << 28, u32::MAX - 1),
+            (u32::MAX - 1, u32::MAX - 1),
+            (u32::MAX, u32::MAX),
+        ] {
+            let varint_len = |value| {
+                let mut bytes = Vec::new();
+                super::super::encoding::encode_varint_u32(&mut bytes, value);
+                bytes.len()
+            };
+            assert_eq!(open_doc_up_to(doc_id), expected);
+            assert_eq!(varint_len(doc_id), varint_len(expected));
+        }
+    }
+
+    #[test]
+    fn single_block_entries_do_not_depend_on_the_doc_id() {
+        let single = |doc_id| build_impact_skip_data(&[vec![(doc_id, 2, 9)]]).unwrap();
+        assert_eq!(single(200), single(9_000));
+        assert_eq!(single(200).level0_doc_up_to(0), Some((1 << 14) - 1));
+        assert_eq!(single(200).level1_doc_up_to(0), Some((1 << 14) - 1));
+
+        let dense = build_impact_skip_data(&[vec![(200, 2, 9), (201, 1, 9)]]).unwrap();
+        assert_eq!(dense.level0_doc_up_to(0), Some(201));
+
+        // With a second block, every entry ends at its own last doc.
+        let blocks = [vec![(3, 1, 9), (200, 2, 9)], vec![(300, 1, 7)]];
+        let two = build_impact_skip_data(&blocks).unwrap();
+        assert_eq!(two.level0_doc_up_to(0), Some(200));
+        assert_eq!(two.level0_doc_up_to(1), Some(300));
+        assert_eq!(two.level1_doc_up_to(0), Some(300));
+        assert_eq!(
+            two.entries().value(0),
+            encode_impact_entry(&blocks[0]).unwrap()
+        );
+
+        assert!(build_impact_skip_data(&[vec![]]).is_err());
     }
 
     #[test]

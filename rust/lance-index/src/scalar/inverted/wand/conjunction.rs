@@ -106,12 +106,18 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 return;
             }
             let block_first = list.block_least_doc_id(posting.block_idx);
-            let Some(block_last) = list
+            let Some(block_up_to) = list
                 .impacts
                 .as_ref()
                 .and_then(|impacts| impacts.level0_doc_up_to(posting.block_idx))
             else {
                 return;
+            };
+            // The entry of a list's only block can end after its last doc.
+            let block_last = if block_count == 1 {
+                block_first
+            } else {
+                block_up_to
             };
             if block_last < block_first
                 || u64::from(block_last) - u64::from(block_first) + 1 != block_count as u64
