@@ -58,7 +58,6 @@ use crossbeam_skiplist::SkipMap;
 use fst::automaton::{Automaton, Levenshtein, Str};
 use fst::{IntoStreamer, Map, Streamer};
 use lance_bitpacking::{BitPacker, BitPacker4x};
-use lance_core::cache::LanceCache;
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::{Error, Result};
 use lance_index::scalar::IndexStore as _;
@@ -74,7 +73,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use lance_index::IndexType;
 use lance_index::pbold;
 use lance_index::scalar::inverted::INVERTED_INDEX_VERSION_V3;
-use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{TrainingCriteria, TrainingOrdering};
 use prost::Message as _;
 
@@ -5377,11 +5375,7 @@ impl MemIndex for FtsMemIndex {
         let partition_id = uuid::Uuid::new_v4().as_u64_pair().0;
         let mut builder = self.to_index_builder(partition_id, generation.total_rows)?;
         let (uuid, dir) = generation.new_index_dir();
-        let store = LanceIndexStore::new(
-            generation.object_store.clone(),
-            dir,
-            Arc::new(LanceCache::no_cache()),
-        );
+        let store = generation.index_store(dir);
         builder.write(&store).await?;
         self.write_fts_metadata(&store, partition_id).await?;
 

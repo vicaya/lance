@@ -84,6 +84,8 @@ pub struct LanceIndexStore {
     io_priority: u64,
     /// None preserves the normal file-writer default; Some caps its configured column cache.
     write_buffer_size: Option<u64>,
+    /// General compression requested for every column that does not name its own.
+    compression: Option<String>,
 }
 
 impl DeepSizeOf for LanceIndexStore {
@@ -132,7 +134,33 @@ impl LanceIndexStore {
             format_version,
             io_priority: 0,
             write_buffer_size: None,
+            compression: None,
         }
+    }
+
+    /// Compress the columns of new index files with `scheme`, such as `"zstd"`.
+    ///
+    /// A column whose field already names a compression keeps it. Existing files
+    /// stay readable, because each file describes its own encoding.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_core::cache::LanceCache;
+    /// # use lance_index::scalar::lance_format::LanceIndexStore;
+    /// # use lance_io::object_store::ObjectStore;
+    /// # #[tokio::main]
+    /// # async fn main() {
+    /// let store = LanceIndexStore::new(
+    ///     Arc::new(ObjectStore::memory()),
+    ///     "index".into(),
+    ///     Arc::new(LanceCache::no_cache()),
+    /// )
+    /// .with_compression("zstd");
+    /// # }
+    /// ```
+    pub fn with_compression(mut self, scheme: impl Into<String>) -> Self {
+        self.compression = Some(scheme.into());
+        self
     }
 
     /// Set cached file sizes to avoid HEAD calls when opening files.
@@ -165,6 +193,16 @@ impl LanceIndexStore {
             relative_path.as_ref()
         ))
         .map_err(|err| Error::invalid_input(format!("invalid index file path {name:?}: {err}")))
+    }
+}
+
+fn request_compression(field: &mut lance_core::datatypes::Field, scheme: &str) {
+    field
+        .metadata
+        .entry(lance_encoding::constants::COMPRESSION_META_KEY.to_string())
+        .or_insert_with(|| scheme.to_string());
+    for child in &mut field.children {
+        request_compression(child, scheme);
     }
 }
 
@@ -611,7 +649,12 @@ impl IndexStore for LanceIndexStore {
         schema: Arc<Schema>,
     ) -> Result<Box<dyn IndexWriter>> {
         let path = self.index_file_path(name)?;
-        let schema = schema.as_ref().try_into()?;
+        let mut schema: lance_core::datatypes::Schema = schema.as_ref().try_into()?;
+        if let Some(scheme) = &self.compression {
+            for field in &mut schema.fields {
+                request_compression(field, scheme);
+            }
+        }
         let writer = self.object_store.create(&path).await?;
         let writer = versions::create_writer(
             self.format_version,
@@ -842,6 +885,56 @@ mod tests {
             128 * 1024 * 1024,
         ));
         Arc::new(LanceIndexStore::new(object_store, test_path, cache))
+    }
+
+    #[tokio::test]
+    async fn compressed_index_files_are_smaller_and_read_back() -> Result<()> {
+        let item = Arc::new(Field::new("item", DataType::LargeBinary, true));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::UInt32, false),
+            Field::new("payload", DataType::List(item.clone()), false),
+        ]));
+        let rows = 20_000;
+        let payloads =
+            arrow_array::LargeBinaryArray::from_iter_values((0..rows).map(|i| format!("word {i}")));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(arrow_array::UInt32Array::from_iter_values(0..rows)),
+                Arc::new(arrow_array::ListArray::new(
+                    item,
+                    arrow::buffer::OffsetBuffer::from_lengths(vec![1; rows as usize]),
+                    Arc::new(payloads),
+                    None,
+                )),
+            ],
+        )?;
+        let mut sizes = vec![];
+        for compression in [None, Some("zstd")] {
+            let tempdir = TempDir::default();
+            let (_, store) = concrete_test_store(&tempdir);
+            let mut store = LanceIndexStore::with_format_version(
+                store.object_store.clone(),
+                store.index_dir.clone(),
+                store.metadata_cache.clone(),
+                ConcreteFileVersion::V2_2,
+            );
+            if let Some(scheme) = compression {
+                store = store.with_compression(scheme);
+            }
+            let mut writer = store.new_index_file("t.lance", schema.clone()).await?;
+            writer.write_record_batch(batch.clone()).await?;
+            sizes.push(writer.finish().await?.size_bytes);
+            let reader = store.open_index_file("t.lance").await?;
+            let read = reader.read_range(0..rows as usize, None).await?;
+            assert_eq!(read.column(0), batch.column(0));
+            // The list's own type differs: its item field names the compression.
+            let (read, written) = (read.column(1).as_list::<i32>(), batch.column(1).as_list());
+            assert_eq!(read.offsets(), written.offsets());
+            assert_eq!(read.values(), written.values());
+        }
+        assert!(sizes[1] < sizes[0] / 2, "sizes: {sizes:?}");
+        Ok(())
     }
 
     #[tokio::test]

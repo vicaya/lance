@@ -9,7 +9,6 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use bytes::Bytes;
 use datafusion::physical_plan::SendableRecordBatchStream;
-use lance_core::cache::LanceCache;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
@@ -84,6 +83,8 @@ pub struct MemTableFlusher {
     /// Session for those opens, sharing the base's store registry. `None` opens
     /// with a fresh session.
     session: Option<Arc<Session>>,
+    /// General compression for the index files. `None` writes them uncompressed.
+    index_compression: Option<String>,
 }
 
 /// What a flushed generation holds, for the manifest entry recording it.
@@ -157,7 +158,14 @@ impl MemTableFlusher {
             warmer: None,
             store_params: None,
             session: None,
+            index_compression: None,
         }
+    }
+
+    /// Set the general compression of the index files, such as `"zstd"`.
+    pub fn with_index_compression(mut self, compression: Option<String>) -> Self {
+        self.index_compression = compression;
+        self
     }
 
     /// Attach the warmer fired pre-commit for each new generation.
@@ -340,12 +348,13 @@ impl MemTableFlusher {
             memtable.batch_count()
         );
 
+        let storage_version = self.base_storage_version().await?;
         let (rows_flushed, deleted) = self
             .write_data_file(
                 &gen_path,
                 memtable,
                 preassigned_data_file_name.as_deref(),
-                self.base_storage_version().await?,
+                storage_version,
             )
             .await?;
 
@@ -365,7 +374,9 @@ impl MemTableFlusher {
         // no secondary index, so this is required on the plain-flush path too —
         // the LSM scanner opens it to dedup the generation. (`flush_with_indexes`
         // writes it on the indexed path.) No-op when the memtable has no PK.
-        self.create_pk_index(&gen_path, memtable.indexes()).await?;
+        let index_version = crate::dataset::versions::index_file_version(storage_version);
+        self.create_pk_index(&gen_path, memtable.indexes(), index_version)
+            .await?;
 
         // Warm before commit (zero cold window); no-op without a warmer.
         let warm_uri = self.path_to_uri(&gen_path);
@@ -634,6 +645,7 @@ impl MemTableFlusher {
         // one manifest below.
         let uri = self.path_to_uri(&gen_path);
         let mut dataset = self.open_generation(&uri).await?;
+        let index_version = crate::dataset::versions::index_file_version(storage_version);
         let all_indexes = self
             .create_indexes(
                 &mut dataset,
@@ -641,7 +653,7 @@ impl MemTableFlusher {
                 index_specs,
                 memtable.indexes(),
                 total_rows,
-                crate::dataset::versions::index_file_version(storage_version),
+                index_version,
             )
             .await?;
         info!(
@@ -652,7 +664,8 @@ impl MemTableFlusher {
 
         // Write the standalone primary-key dedup index (sidecar, not a manifest
         // index — the block-list opens it directly by path).
-        self.create_pk_index(&gen_path, memtable.indexes()).await?;
+        self.create_pk_index(&gen_path, memtable.indexes(), index_version)
+            .await?;
 
         // Write a single manifest that records the fragments, the
         // within-generation deletion vector, and all indexes, overwriting the
@@ -721,6 +734,7 @@ impl MemTableFlusher {
                 total_rows,
                 name: &spec.name,
                 storage_version,
+                index_compression: self.index_compression.as_deref(),
             };
             let training_data = match index
                 .flush(&FlushContext {
@@ -768,12 +782,13 @@ impl MemTableFlusher {
         &self,
         gen_path: &Path,
         mem_indexes: Option<&IndexStore>,
+        version: ConcreteFileVersion,
     ) -> Result<()> {
         use datafusion::physical_plan::SendableRecordBatchStream;
         use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
         use lance_index::scalar::btree::train_btree_index;
-        use lance_index::scalar::lance_format::LanceIndexStore;
 
+        use crate::dataset::mem_wal::index::sstable_index_store;
         use crate::dataset::mem_wal::util::pk_index_path;
 
         let Some(registry) = mem_indexes else {
@@ -785,10 +800,11 @@ impl MemTableFlusher {
         }
 
         let schema = batches[0].schema();
-        let store = LanceIndexStore::new(
-            self.object_store.clone(),
+        let store = sstable_index_store(
+            &self.object_store,
             pk_index_path(gen_path),
-            Arc::new(LanceCache::no_cache()),
+            version,
+            self.index_compression.as_deref(),
         );
         let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
             schema,
@@ -1623,8 +1639,11 @@ mod tests {
     /// BTree at `{gen}/_pk_index` that the block-list can reopen by path and
     /// probe by value — including for a within-gen-superseded PK (existence,
     /// not visibility).
+    #[rstest]
     #[tokio::test]
-    async fn sstable_pk_index_sidecar_is_probeable() {
+    async fn sstable_pk_index_sidecar_is_probeable(
+        #[values(None, Some("zstd"))] compression: Option<&str>,
+    ) {
         use lance_core::cache::LanceCache;
         use lance_index::metrics::NoOpMetricsCollector;
         use lance_index::registry::IndexPluginRegistry;
@@ -1674,6 +1693,7 @@ mod tests {
             manifest_store.clone(),
         );
         let result = flusher
+            .with_index_compression(compression.map(str::to_string))
             .flush_with_indexes(&memtable, epoch, &[], 1, durable)
             .await
             .unwrap();
@@ -2518,6 +2538,14 @@ mod tests {
         spec: MemIndexSpec,
         batch: RecordBatch,
     ) -> Result<(Dataset, TempDir)> {
+        flush_generation_compressed(spec, batch, None).await
+    }
+
+    async fn flush_generation_compressed(
+        spec: MemIndexSpec,
+        batch: RecordBatch,
+        compression: Option<&str>,
+    ) -> Result<(Dataset, TempDir)> {
         use crate::dataset::mem_wal::index::IndexStore;
 
         let (store, base_path, base_uri, temp_dir) = create_local_store().await;
@@ -2544,6 +2572,7 @@ mod tests {
             shard_id,
             manifest_store,
         )
+        .with_index_compression(compression.map(str::to_string))
         .flush_with_indexes(&memtable, epoch, &specs, 1, durable)
         .await?;
         let generation = Dataset::open(&format!(
@@ -2655,6 +2684,54 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains(message), "{error}");
+    }
+
+    /// The text index is written at the version of the data files, and compressing
+    /// it changes its size but not its answers.
+    #[tokio::test]
+    async fn a_full_text_index_follows_the_table_version_and_compression() {
+        use crate::dataset::index::LanceIndexStoreExt;
+        use crate::index::DatasetIndexExt;
+        use lance_index::scalar::lance_format::LanceIndexStore;
+        use lance_index::scalar::{FullTextSearchQuery, IndexStore as _};
+
+        let texts: Vec<String> = (0..900).map(|i| format!("common word{i}")).collect();
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let mut sizes = vec![];
+        for compression in [None, Some("zstd")] {
+            let spec = MemIndexSpec::fts("text_fts", 1, "text");
+            let (generation, _dir) =
+                flush_generation_compressed(spec, text_batch(&texts), compression)
+                    .await
+                    .unwrap();
+            for (word, expected) in [("common", 900), ("word7", 1), ("absent", 0)] {
+                let found = generation
+                    .scan()
+                    .full_text_search(FullTextSearchQuery::new(word.to_string()))
+                    .unwrap()
+                    .try_into_batch()
+                    .await
+                    .unwrap();
+                assert_eq!(found.num_rows(), expected, "{word} with {compression:?}");
+            }
+
+            let index = generation.load_indices().await.unwrap()[0].clone();
+            let store = LanceIndexStore::from_dataset_for_existing(&generation, &index)
+                .await
+                .unwrap();
+            let mut size = 0;
+            let dir = generation.indices_dir().join(index.uuid.to_string());
+            for file in std::fs::read_dir(format!("/{dir}")).unwrap() {
+                let file = file.unwrap();
+                let name = file.file_name().into_string().unwrap();
+                let reader = store.open_index_file(&name).await.unwrap();
+                // Only the 2.0 reader splits batches by bytes.
+                assert!(!reader.guarantees_byte_splitting(), "{name}");
+                size += file.metadata().unwrap().len();
+            }
+            sizes.push(size);
+        }
+        assert!(sizes[1] < sizes[0], "sizes: {sizes:?}");
     }
 
     /// A flushed full-text index with word positions answers a phrase query.

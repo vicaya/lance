@@ -1188,6 +1188,7 @@ impl ShardWriter {
                 manifest_store.clone(),
             )
             .with_warmer(config.warmer.clone())
+            .with_index_compression(config.index_compression.clone())
             .with_storage_context(config.store_params.clone(), config.session.clone()),
         );
 
@@ -1307,6 +1308,7 @@ impl ShardWriter {
                 manifest_store,
             )
             .with_warmer(config.warmer.clone())
+            .with_index_compression(config.index_compression.clone())
             .with_storage_context(config.store_params.clone(), config.session.clone()),
         );
 

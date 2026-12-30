@@ -17,12 +17,14 @@ use arrow_array::RecordBatch;
 use datafusion::common::ScalarValue;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use lance_core::cache::LanceCache;
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_index::scalar::expression::ScalarQueryParser;
+use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::TrainingCriteria;
 use lance_io::object_store::ObjectStore;
 use lance_table::format::IndexMetadata;
@@ -239,6 +241,25 @@ impl ResolvedIndex {
     }
 }
 
+/// A store for the index files of an SSTable.
+pub fn sstable_index_store(
+    object_store: &Arc<ObjectStore>,
+    dir: Path,
+    version: ConcreteFileVersion,
+    compression: Option<&str>,
+) -> LanceIndexStore {
+    let store = LanceIndexStore::with_format_version(
+        object_store.clone(),
+        dir,
+        Arc::new(LanceCache::no_cache()),
+        version,
+    );
+    match compression {
+        Some(scheme) => store.with_compression(scheme),
+        None => store,
+    }
+}
+
 /// The flushed generation, already committed, for an index that writes its own
 /// file into it.
 pub struct GenerationWrite<'a> {
@@ -254,9 +275,21 @@ pub struct GenerationWrite<'a> {
     pub name: &'a str,
     /// File version the index is written at, matching the flushed data.
     pub storage_version: ConcreteFileVersion,
+    /// General compression to ask for in the index files, if any.
+    pub index_compression: Option<&'a str>,
 }
 
 impl GenerationWrite<'_> {
+    /// A store for index files under `dir`, at the generation's file version.
+    pub(crate) fn index_store(&self, dir: Path) -> LanceIndexStore {
+        sstable_index_store(
+            self.object_store,
+            dir,
+            self.storage_version,
+            self.index_compression,
+        )
+    }
+
     /// A fresh index id and the directory its files go in.
     pub fn new_index_dir(&self) -> (Uuid, Path) {
         let uuid = Uuid::new_v4();

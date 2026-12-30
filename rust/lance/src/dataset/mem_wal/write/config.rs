@@ -211,6 +211,13 @@ pub struct ShardWriterConfig {
     /// Default: false
     pub delete_flushed_wal: bool,
 
+    /// General compression, such as `"zstd"`, for the full-text and primary-key
+    /// index files of each SSTable. Vector and other index files are unaffected.
+    ///
+    /// Only new files change; files written with another setting stay readable.
+    /// Default: None (no general compression)
+    pub index_compression: Option<String>,
+
     /// Optional sink for write-path events, currently flush latency. Wired to
     /// the flush handlers; supplied by the consumer (e.g. the WAL pod), which
     /// owns the aggregation Lance would otherwise have to pick for it.
@@ -262,6 +269,7 @@ impl Default for ShardWriterConfig {
             stats_log_interval: Some(Duration::from_secs(60)), // 1 minute
             frozen_memtable_grace: Duration::ZERO,
             delete_flushed_wal: false,
+            index_compression: None,
             enable_memtable: true,
             hnsw_params: HashMap::new(),
             index_overrides: HashMap::new(),
@@ -390,6 +398,21 @@ impl ShardWriterConfig {
     /// ```
     pub fn with_delete_flushed_wal(mut self, delete: bool) -> Self {
         self.delete_flushed_wal = delete;
+        self
+    }
+
+    /// Set the general compression of SSTable index files. See
+    /// [`ShardWriterConfig::index_compression`].
+    ///
+    /// ```
+    /// use lance::dataset::mem_wal::ShardWriterConfig;
+    /// use uuid::Uuid;
+    ///
+    /// let config = ShardWriterConfig::new(Uuid::new_v4()).with_index_compression("zstd");
+    /// assert_eq!(config.index_compression.as_deref(), Some("zstd"));
+    /// ```
+    pub fn with_index_compression(mut self, scheme: impl Into<String>) -> Self {
+        self.index_compression = Some(scheme.into());
         self
     }
 

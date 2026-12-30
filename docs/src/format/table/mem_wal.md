@@ -219,6 +219,10 @@ The `_pk_index/` sidecar is not a maintained user index, is not registered in th
 Its identity is its immutable SSTable path.
 Readers open it directly from `{sstable_path}/_pk_index`.
 
+The Rust writer writes these files, and the full-text index files, at the base table's file format version.
+Its `index_compression` option additionally asks for general compression, such as `zstd`.
+Each file describes its own encoding, so readers must not assume a version.
+
 The `_pk_index/` directory is a Lance scalar BTree index store:
 
 ```text

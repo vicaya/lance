@@ -626,6 +626,7 @@ fn bench_lance_memwal_write(c: &mut Criterion) {
                                     stats_log_interval: default_config.stats_log_interval,
                                     frozen_memtable_grace: default_config.frozen_memtable_grace,
                                     delete_flushed_wal: default_config.delete_flushed_wal,
+                                    index_compression: default_config.index_compression.clone(),
                                     enable_memtable,
                                     hnsw_params: default_config.hnsw_params,
                                     warmer: None,
